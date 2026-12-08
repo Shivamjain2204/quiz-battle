@@ -31,6 +31,10 @@ You can use a **new project** (cleanest) or your existing one. The tables don't 
 **SQL Editor** → paste everything from `supabase/schema.sql` → **Run**.
 It warns about "destructive operations". That's only the `drop ... if exists` lines, so it's safe.
 
+### 2b. Already ran the SQL before? Run the update too
+If your project was set up before these updates, run each file in `supabase/migrations/` once, in order:
+`002_auto_advance.sql`, then `003_avatars_streaks.sql`.
+
 ### 3. Turn on anonymous sign-ins (needed for players)
 **Authentication → Sign In / Providers → Allow anonymous sign-ins → ON → Save**
 

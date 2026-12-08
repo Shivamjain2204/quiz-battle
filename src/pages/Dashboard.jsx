@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { supabase, errorText } from '../supabaseClient'
 import { sampleQuiz } from '../sampleQuiz'
 import AiLoader from '../components/AiLoader'
+import Logo from '../components/Logo'
 
 const TOPIC_IDEAS = ['JavaScript', 'Indian history', 'Cricket', 'Space', 'World capitals', 'Bollywood']
 
@@ -92,11 +93,17 @@ export default function Dashboard({ session }) {
   return (
     <div className="page">
       <header className="topbar">
-        <div>
-          <h1>My Quizzes</h1>
-          <p className="muted small">{session.user.email}</p>
+        <div className="row">
+          <Logo size={40} />
+          <div>
+            <h1>My Quizzes</h1>
+            <p className="muted small">{session.user.email}</p>
+          </div>
         </div>
-        <button className="secondary" onClick={() => supabase.auth.signOut()}>Log out</button>
+        <div className="row">
+          <Link to="/host/history"><button className="secondary">📜 Past games</button></Link>
+          <button className="secondary" onClick={() => supabase.auth.signOut()}>Log out</button>
+        </div>
       </header>
 
       <form className="card ai-card" onSubmit={generateQuiz}>
@@ -146,10 +153,10 @@ export default function Dashboard({ session }) {
         <p className="center muted">No quizzes yet. Create one, or add the sample quiz to try it out.</p>
       ) : (
         <ul className="list">
-          {quizzes.map((q) => {
+          {quizzes.map((q, i) => {
             const count = q.questions?.[0]?.count ?? 0
             return (
-              <li key={q.id} className="card quiz-row">
+              <li key={q.id} className="card quiz-row row-in lift" style={{ '--i': i }}>
                 <div>
                   <h3>{q.title}</h3>
                   <p className="muted small">{count} question{count === 1 ? '' : 's'}</p>

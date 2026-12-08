@@ -53,7 +53,9 @@ create table if not exists public.players (
   game_id    uuid not null references public.games (id) on delete cascade,
   user_id    uuid not null default auth.uid() references auth.users (id) on delete cascade,
   nickname   text not null check (char_length(nickname) between 1 and 20),
+  avatar     text not null default '🙂',                  -- emoji the player picked
   score      int  not null default 0,
+  streak     int  not null default 0,                     -- correct answers in a row
   joined_at  timestamptz not null default now(),
   unique (game_id, user_id)
 );
@@ -69,11 +71,17 @@ create table if not exists public.answers (
   user_id      uuid not null references auth.users (id) on delete cascade,
   choice       int  not null,
   is_correct   boolean not null,
-  points       int  not null default 0,
+  points       int  not null default 0,                   -- includes the streak bonus
+  bonus        int  not null default 0,                   -- streak bonus part of the points
   answered_at  timestamptz not null default now(),
   unique (player_id, question_id)                          -- one answer per question
 );
 create index if not exists answers_game_question_idx on public.answers (game_id, question_id);
+
+-- For projects created before avatars/streaks existed (safe to run again)
+alter table public.players add column if not exists avatar text not null default '🙂';
+alter table public.players add column if not exists streak int  not null default 0;
+alter table public.answers add column if not exists bonus  int  not null default 0;
 
 
 -- =====================================================================
@@ -230,22 +238,29 @@ begin
 end;
 $$;
 
--- PLAYER: join with a code + nickname → returns { game_id, player_id }
-create or replace function public.join_game(p_code text, p_nickname text)
+-- PLAYER: join with a code + nickname + avatar → returns { game_id, player_id }
+drop function if exists public.join_game(text, text);
+create or replace function public.join_game(p_code text, p_nickname text, p_avatar text default null)
 returns json
 language plpgsql security definer
 set search_path = ''
 as $$
 declare
-  v_game   public.games;
-  v_player public.players;
-  v_name   text := trim(p_nickname);
+  v_game    public.games;
+  v_player  public.players;
+  v_name    text := trim(p_nickname);
+  v_avatars text[] := array['🦊','🐼','🐯','🦁','🐸','🐵','🐙','🦄','🐧','🐨','🐻','🐰','🦉','🐲','🤖','👻'];
+  v_avatar  text := p_avatar;
 begin
   if auth.uid() is null then
     raise exception 'Not signed in';
   end if;
   if char_length(v_name) < 1 or char_length(v_name) > 20 then
     raise exception 'Nickname must be 1 to 20 characters';
+  end if;
+  -- Only allow avatars from our list; otherwise pick a random one
+  if v_avatar is null or not (v_avatar = any(v_avatars)) then
+    v_avatar := v_avatars[1 + floor(random() * array_length(v_avatars, 1))::int];
   end if;
 
   select * into v_game from public.games
@@ -272,8 +287,8 @@ begin
     raise exception 'That nickname is taken in this game';
   end if;
 
-  insert into public.players (game_id, user_id, nickname)
-  values (v_game.id, auth.uid(), v_name)
+  insert into public.players (game_id, user_id, nickname, avatar)
+  values (v_game.id, auth.uid(), v_name, v_avatar)
   returning * into v_player;
 
   return json_build_object('game_id', v_game.id, 'player_id', v_player.id);
@@ -323,6 +338,7 @@ $$;
 
 -- PLAYER: answer the current question. Score is worked out here, on the server:
 -- correct = 500 to 1000 points (faster = more), wrong = 0.
+-- STREAK BONUS: from the 3rd correct answer in a row → +100, then +200, then +300 (max).
 create or replace function public.submit_answer(p_game_id uuid, p_choice int)
 returns json
 language plpgsql security definer
@@ -335,6 +351,8 @@ declare
   v_elapsed  numeric;
   v_correct  boolean;
   v_points   int;
+  v_streak   int;
+  v_bonus    int;
 begin
   select * into v_game from public.games where id = p_game_id;
   if not found or v_game.status <> 'question' then
@@ -364,12 +382,19 @@ begin
                  else 0
                end;
 
-  insert into public.answers (game_id, question_id, player_id, user_id, choice, is_correct, points)
-  values (p_game_id, v_q.id, v_player.id, auth.uid(), p_choice, v_correct, v_points)
+  -- Streak: +1 if correct, back to 0 if wrong
+  v_streak := case when v_correct then v_player.streak + 1 else 0 end;
+  v_bonus  := case when v_streak >= 3 then 100 * least(v_streak - 2, 3) else 0 end;
+
+  insert into public.answers (game_id, question_id, player_id, user_id, choice, is_correct, points, bonus)
+  values (p_game_id, v_q.id, v_player.id, auth.uid(), p_choice, v_correct, v_points + v_bonus, v_bonus)
   on conflict (player_id, question_id) do nothing;
 
   if found then
-    update public.players set score = score + v_points where id = v_player.id;
+    update public.players
+    set score  = score + v_points + v_bonus,
+        streak = v_streak
+    where id = v_player.id;
     return json_build_object('accepted', true);
   end if;
 
@@ -377,8 +402,30 @@ begin
 end;
 $$;
 
--- HOST: go to the next question (or finish the game after the last one)
-create or replace function public.host_next(p_game_id uuid)
+-- Players who didn't answer the current question lose their streak
+create or replace function public.reset_missed_streaks(p_game_id uuid)
+returns void
+language sql security definer
+set search_path = ''
+as $$
+  update public.players p
+  set streak = 0
+  where p.game_id = p_game_id
+    and p.streak <> 0
+    and not exists (
+      select 1 from public.answers a
+      join public.games g on g.id = p_game_id
+      where a.player_id = p.id
+        and a.question_id = (public.question_at(g.quiz_id, g.current_index)).id
+    );
+$$;
+
+-- HOST: go to the next question (or finish the game after the last one).
+-- p_from_index = "the question I think we're on". If the game has already moved
+-- past it (auto-timer and a button click at the same moment), nothing happens,
+-- so a question can never be skipped by accident.
+drop function if exists public.host_next(uuid);
+create or replace function public.host_next(p_game_id uuid, p_from_index int default null)
 returns public.games
 language plpgsql security definer
 set search_path = ''
@@ -387,10 +434,24 @@ declare
   v_game  public.games;
   v_total int;
 begin
+  -- "for update" locks the row, so two calls at once run one after the other
   select * into v_game from public.games
-  where id = p_game_id and host_id = auth.uid();
+  where id = p_game_id and host_id = auth.uid()
+  for update;
   if not found then
     raise exception 'Only the host can do this';
+  end if;
+
+  if v_game.status = 'finished' then
+    return v_game;
+  end if;
+  if p_from_index is not null and v_game.current_index <> p_from_index then
+    return v_game;   -- already moved on, do nothing
+  end if;
+
+  -- Leaving a question directly (no reveal step)? Missed answers break the streak.
+  if v_game.status = 'question' then
+    perform public.reset_missed_streaks(p_game_id);
   end if;
 
   select count(*) into v_total from public.questions where quiz_id = v_game.quiz_id;
@@ -425,13 +486,14 @@ begin
   where id = p_game_id and host_id = auth.uid() and status = 'question'
   returning * into v_game;
 
-  if not found then
+  if found then
+    perform public.reset_missed_streaks(p_game_id);   -- no answer = streak lost
+  else
     select * into v_game from public.games where id = p_game_id and host_id = auth.uid();
   end if;
   return v_game;
 end;
 $$;
-
 
 -- =====================================================================
 -- 5. PERMISSIONS
@@ -444,16 +506,17 @@ grant select on public.players, public.answers to authenticated;
 
 revoke execute on function
   public.is_real_user(), public.is_game_host(uuid), public.is_game_player(uuid),
-  public.question_at(uuid, int), public.create_game(uuid), public.join_game(text, text),
+  public.question_at(uuid, int), public.reset_missed_streaks(uuid),
+  public.create_game(uuid), public.join_game(text, text, text),
   public.get_question(uuid), public.submit_answer(uuid, int),
-  public.host_next(uuid), public.host_reveal(uuid)
+  public.host_next(uuid, int), public.host_reveal(uuid)
 from public, anon;
 
 grant execute on function
   public.is_real_user(), public.is_game_host(uuid), public.is_game_player(uuid),
-  public.create_game(uuid), public.join_game(text, text),
+  public.create_game(uuid), public.join_game(text, text, text),
   public.get_question(uuid), public.submit_answer(uuid, int),
-  public.host_next(uuid), public.host_reveal(uuid)
+  public.host_next(uuid, int), public.host_reveal(uuid)
 to authenticated;
 
 
