@@ -115,13 +115,37 @@ export default function PlayGame({ session }) {
   }
 
   if (game.status === 'finished') {
-    const rank = ranking.findIndex((p) => p.id === me.id) + 1
+    // Same score = same rank (e.g. 1, 2, 2, 4)
+    const ranked = ranking.map((p) => ({
+      ...p,
+      rank: ranking.findIndex((x) => x.score === p.score) + 1,
+    }))
+    const myRank = ranked.find((p) => p.id === me.id)?.rank
+    const medal = (rank) => ({ 1: '🥇', 2: '🥈', 3: '🥉' }[rank] || rank)
+
     return (
       <div className="page narrow stage">
         {header}
-        <div className="pulse">{rank === 1 ? '🏆' : rank <= 3 ? '🎉' : '👏'}</div>
-        <h2>{rank ? `You finished #${rank}` : 'Game over'}</h2>
-        <p className="muted">out of {ranking.length} players · {me.score} points</p>
+        <div className="pulse">{myRank === 1 ? '🏆' : myRank <= 3 ? '🎉' : '👏'}</div>
+        <h2>{myRank ? `You finished #${myRank}` : 'Game over'}</h2>
+        <p className="muted">out of {ranking.length} player{ranking.length === 1 ? '' : 's'} · {me.score} points</p>
+
+        <div className="final-board">
+          <h3 className="final-board-title">Final leaderboard</h3>
+          <ol className="leaderboard">
+            {ranked.map((p) => (
+              <li key={p.id} className={`${p.id === me.id ? 'me' : ''} ${p.rank <= 3 ? `top top-${p.rank}` : ''}`}>
+                <span className="rank">{medal(p.rank)}</span>
+                <span className="name">
+                  {p.nickname}
+                  {p.id === me.id && <span className="you-tag">You</span>}
+                </span>
+                <span className="score">{p.score}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
+
         <Link to="/"><button className="secondary">Play again</button></Link>
       </div>
     )
